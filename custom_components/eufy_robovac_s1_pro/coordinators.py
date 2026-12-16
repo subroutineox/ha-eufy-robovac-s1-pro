@@ -6,6 +6,7 @@ import logging
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from . import clean_mode as cm
 from .room_clean import DPS_TIMER
 from .tuya import Message, TuyaDevice
 
@@ -37,6 +38,11 @@ class EufyTuyaDataUpdateCoordinator(DataUpdateCoordinator):
         self._timer_waiter: asyncio.Future | None = None
         # Schuetzt die Folge "aufraeumen - anlegen - pruefen" vor parallelen Aufrufen.
         self.timer_lock = asyncio.Lock()
+        # Gewuenschter Reinigungsmodus (Schluessel aus clean_mode.MODES). Er wird
+        # in Home Assistant gefuehrt und gespeichert, weil der Roboter ihn nur
+        # bei Aenderungen meldet - siehe clean_mode.py.
+        self.cleaning_mode: str | None = None
+        self.mode_saver = None  # async (device_id, mode), gesetzt in __init__.py
 
         extra_handler_list = [self.handle_tuya_message]
 
@@ -75,9 +81,21 @@ class EufyTuyaDataUpdateCoordinator(DataUpdateCoordinator):
 
         return existing_dps
 
+    async def async_set_cleaning_mode(self, mode: str) -> None:
+        """Gewuenschten Modus setzen, speichern und die Anzeige aktualisieren."""
+        if mode not in cm.MODES or mode == self.cleaning_mode:
+            return
+        self.cleaning_mode = mode
+        if self.mode_saver is not None:
+            try:
+                await self.mode_saver(self.device_id, mode)
+            except Exception:
+                logger.exception("Reinigungsmodus konnte nicht gespeichert werden")
+        self.async_update_listeners()
+
     async def handle_tuya_message(self, message, _):
         dps = dict(message.payload["dps"])
-        self.handle_new_dps(dps, async_set_updated_data_upon_change=True)
+        merged = self.handle_new_dps(dps, async_set_updated_data_upon_change=True)
         # Antwort auf eine Zeitplan-Anfrage (DPS 164) an einen wartenden Aufrufer
         # weitergeben. Antworten auf die regelmaessige Statusabfrage (GET) zaehlen
         # nicht: die liefern womoeglich noch den alten Stand.
@@ -89,6 +107,12 @@ class EufyTuyaDataUpdateCoordinator(DataUpdateCoordinator):
             and DPS_TIMER in dps
         ):
             waiter.set_result(dps[DPS_TIMER])
+        # Startwert: solange noch kein Modus gespeichert ist, gilt, was der
+        # Roboter meldet. Danach aendert ihn nur noch das Auswahlfeld.
+        if self.cleaning_mode is None:
+            reported = cm.mode_from_dps(merged)
+            if reported is not None:
+                await self.async_set_cleaning_mode(reported)
 
     async def async_send_timer(self, value: str, timeout: float = 3.0) -> str | None:
         """Schreibt einen Wert auf DPS 164 und wartet auf die Antwort des Geraets.

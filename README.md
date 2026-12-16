@@ -41,12 +41,23 @@ data:
   rooms: [3, 4]      # cleaned in this order
   delay: 120         # seconds, rounded up to the next full minute
   repeats: 1         # optional, 1 or 2 passes
+  mode: mop_middle   # optional: vacuum, mop_low, mop_middle, mop_high
 ```
 
-Fan speed, water level and whether to mop are **taken from the robot's current
-settings** — DPS 9, DPS 10 and DPS 154. Set them however you like (the vacuum
-entity's fan speed, or `select.cleaning_mode`) and the scheduled clean uses the
-same values. One setting, no second place to maintain.
+Whether to mop and how much water to use come from **`select.cleaning_mode`**.
+The integration keeps that choice itself and stores it across restarts, because
+the robot only reports its mode (DPS 154) when it changes — never in the regular
+status poll — and during a task it reports the task's values instead of the
+base setting. Selecting a mode also writes it to the robot, so manual starts use
+the same setting. A mode changed in the Eufy app is not picked up; the entity's
+`reported_by_robot` attribute shows what the robot last reported.
+
+Fan speed is read from the robot (DPS 9), which every status poll delivers.
+
+If the mode is not known at all (fresh install, nothing reported yet), the task
+is **rejected** with `eufy_robovac_s1_pro_clean_rejected` rather than silently
+planned as vacuum-only. `clean_scheduled` carries `mode`, `mop`, `water` and
+`fan`, so automations can show what was actually planned.
 
 ```yaml
 action: eufy_robovac_s1_pro.cancel_clean
@@ -80,8 +91,10 @@ IDs usually start at 0 and are contiguous. Rename them back afterwards.
 - Do Not Disturb suppresses scheduled tasks. A task landing inside that window
   silently does nothing.
 - Because tasks fire on the minute, there is up to a minute of latency.
-- After a Home Assistant restart the robot only publishes a small set of simple
-  values. Cleaning mode and similar stay unknown until something changes.
+- The status poll only returns a small set of simple values (DPS 6–10, 40, 156,
+  158, 159, 161, 163). Everything else, such as the detailed status on DPS 153,
+  only arrives when it changes and is unknown after a Home Assistant restart
+  until then. The cleaning mode is stored by the integration for that reason.
 - Only tested on firmware 7.0.154.
 
 ### Protocol notes
@@ -201,10 +214,10 @@ You'll need the following information during setup:
 2. Check if the device is online in the Eufy app
 3. Check Home Assistant logs for details
 
-### Cleaning mode shows "unknown" after a restart
+### Cleaning mode shows "unknown"
 
-The robot only publishes DPS 154 when something changes. After a restart it may
-take a while before the mode is known. Selecting any mode once fixes it.
+This only happens before a mode has ever been selected or reported. Select a
+mode once; it is stored from then on and survives restarts.
 
 ### A scheduled room clean never started
 
@@ -217,6 +230,19 @@ Please report bugs and feature requests via [Issues](https://github.com/subrouti
 Pull requests are welcome!
 
 ## Changelog
+
+### v1.2.6 (fork)
+- **Fix: first room clean after a restart ran vacuum-only.** The mopping flag
+  was read from the last reported DPS 154, which the robot does not include in
+  its status poll. After a Home Assistant restart it was missing and counted as
+  "vacuum only", while `select.cleaning_mode` still showed the restored value.
+  The cleaning mode is now kept and stored by the integration and used for both
+  the select entity and `clean_rooms`.
+- `clean_rooms` rejects a task when mode or fan speed are unknown instead of
+  guessing, and accepts an optional `mode` for a single task.
+- `clean_scheduled` reports `mode`, `mop`, `water` and `fan`.
+- `select.cleaning_mode` has a `reported_by_robot` attribute for diagnosis.
+- Unit tests for the mode logic and the timer payload (`python -m unittest`).
 
 ### v1.2.0 (fork)
 - **New: scheduled cleans inherit the live settings** — fan speed, water level

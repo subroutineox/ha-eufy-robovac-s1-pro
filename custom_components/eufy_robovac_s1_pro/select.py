@@ -1,8 +1,6 @@
 """Select platform for Eufy Robovac."""
-import base64
-import logging
-from typing import Any
 import asyncio
+import logging
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
@@ -12,90 +10,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import clean_mode as cm
 from .const import CONF_COORDINATOR, CONF_DISCOVERED_DEVICES, DOMAIN
 
 logger = logging.getLogger(__name__)
-
-# S1 Pro Cleaning Mode definitions
-CLEANING_MODES = {
-    "vacuum": {
-        "name": "Vacuum Only",
-        "dps154": "FAoKCgASABoAIgIIAhIGCAEQASAB",
-        "dps10": None
-    },
-    "mop_low": {
-        "name": "Vacuum and Mop (Water Level: Low)",
-        "dps154": "FAoKCgIIAhIAGgAiABIGCAEQASAB",
-        "dps10": "low"
-    },
-    "mop_middle": {
-        "name": "Vacuum and Mop (Water Level: Medium)",
-        "dps154": "FgoMCgIIAhIAGgAiAggBEgYIARABIAE=",
-        "dps10": "middle"
-    },
-    "mop_high": {
-        "name": "Vacuum and Mop (Water Level: High)",
-        "dps154": "FgoMCgIIAhIAGgAiAggCEgYIARABIAE=",
-        "dps10": "high"
-    }
-}
-
-# Map DPS values to mode names
-DPS_TO_MODE_MAP = {
-    ("FAoKCgASABoAIgIIAhIGCAEQASAB", None): "vacuum",
-    ("FAoKCgIIAhIAGgAiABIGCAEQASAB", "low"): "mop_low",
-    ("FgoMCgIIAhIAGgAiAggBEgYIARABIAE=", "middle"): "mop_middle",
-    ("FgoMCgIIAhIAGgAiAggCEgYIARABIAE=", "high"): "mop_high",
-}
-
-
-def _is_mopping(dps154: str) -> bool | None:
-    """Liest aus DPS 154, ob gewischt wird. None = nicht auswertbar."""
-    try:
-        raw = base64.b64decode(dps154)
-    except Exception:
-        return None
-    if not raw:
-        return None
-    i = 0
-    n = 0
-    shift = 0
-    while i < len(raw):                       # Laengen-Varint ueberspringen
-        b = raw[i]; i += 1
-        n |= (b & 0x7F) << shift; shift += 7
-        if not b & 0x80:
-            break
-    body = raw[i:] if n == len(raw) - i else raw
-    # Feld 1 (laengenbegrenzt) suchen, darin Feld 1: gesetzt = Wischen an
-    j = 0
-    while j < len(body):
-        key = body[j]; j += 1
-        f, w = key >> 3, key & 7
-        if w != 2:
-            return None
-        if j >= len(body):
-            return None
-        ln = body[j]; j += 1
-        if ln > 0x7F or j + ln > len(body):
-            return None
-        sub = body[j:j + ln]; j += ln
-        if f == 1:
-            k = 0
-            while k < len(sub):
-                sk = sub[k]; k += 1
-                sf, sw = sk >> 3, sk & 7
-                if sw != 2:
-                    return None
-                if k >= len(sub):
-                    return None
-                sl = sub[k]; k += 1
-                if sl > 0x7F or k + sl > len(sub):
-                    return None
-                val = sub[k:k + sl]; k += sl
-                if sf == 1:
-                    return len(val) > 0
-            return False
-    return None
 
 
 async def async_setup_entry(
@@ -111,14 +29,18 @@ async def async_setup_entry(
     entities = []
     for device_id, props in discovered_devices.items():
         entities.append(CleaningModeSelect(coordinator=props[CONF_COORDINATOR]))
-    
+
     async_add_entities(entities)
 
 
 class CleaningModeSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
-    """Select entity for cleaning mode.
-    
-    RestoreEntity を使用して再起動後もDPSが読めるまで最終値を保持します。
+    """Auswahlfeld fuer den Reinigungsmodus.
+
+    Angezeigt wird der gewuenschte Modus, den der Coordinator fuehrt und
+    dauerhaft speichert - nicht mehr der Live-Zustand des Roboters. Den meldet
+    der Roboter nur bei Aenderungen (nach einem Neustart fehlt er) und waehrend
+    eines Auftrags mit den Werten des Auftrags. Was der Roboter zuletzt
+    gemeldet hat, steht zur Diagnose im Attribut reported_by_robot.
     """
 
     _attr_name = "Cleaning Mode"
@@ -129,19 +51,19 @@ class CleaningModeSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
         """Initialize the select entity."""
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.tuya_client.device_id}_cleaning_mode"
-        self._restored_option = None
-    
+
     async def async_added_to_hass(self) -> None:
-        """Restore last known value on startup."""
+        """Umstieg von aelteren Versionen: dort stand der Modus nur im Zustand
+        dieser Entitaet. Ist noch nichts gespeichert, wird er von dort geholt."""
         await super().async_added_to_hass()
+        if self.coordinator.cleaning_mode is not None:
+            return
         last_state = await self.async_get_last_state()
-        if last_state and last_state.state not in (None, "unknown", "unavailable"):
-            # Validate that restored value is a known option
-            valid_options = [CLEANING_MODES[m]["name"] for m in CLEANING_MODES]
-            if last_state.state in valid_options:
-                self._restored_option = last_state.state
-                logger.debug("Restored Cleaning Mode: %s", self._restored_option)
-        
+        mode = cm.key_of(last_state.state) if last_state else None
+        if mode is not None:
+            logger.debug("Reinigungsmodus aus dem letzten Zustand uebernommen: %s", mode)
+            await self.coordinator.async_set_cleaning_mode(mode)
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device info."""
@@ -155,65 +77,40 @@ class CleaningModeSelect(CoordinatorEntity, RestoreEntity, SelectEntity):
     @property
     def options(self) -> list[str]:
         """Return available options."""
-        return [CLEANING_MODES[mode]["name"] for mode in CLEANING_MODES.keys()]
+        return cm.names()
 
     @property
     def current_option(self) -> str | None:
-        """Aktuellen Modus bestimmen.
+        """Der gewuenschte Modus; None, solange noch keiner bekannt ist."""
+        return cm.name_of(self.coordinator.cleaning_mode)
 
-        Frueher wurde DPS 154 als kompletter Base64-String verglichen. Dieser
-        Wert aendert sich aber auch mit der Saugstufe, wodurch keiner der
-        hinterlegten Strings mehr passte und der Modus "unbekannt" wurde.
-        Jetzt wird nur das Wischen aus DPS 154 gelesen (Feld 1.1 gesetzt =
-        Wischen aktiv) und die Wasserstufe aus DPS 10.
-        """
-        if not self.coordinator.data:
-            return self._restored_option
-
-        dps154 = self.coordinator.data.get("154", "")
-        dps10 = self.coordinator.data.get("10", None)
-        water = dps10 if isinstance(dps10, str) and dps10 in ("low", "middle", "high") else None
-
-        # Exakte Treffer weiterhin zuerst - falls das Geraet doch mal passt.
-        if (dps154, water) in DPS_TO_MODE_MAP:
-            return CLEANING_MODES[DPS_TO_MODE_MAP[(dps154, water)]]["name"]
-
-        mopping = _is_mopping(dps154)
-        if mopping is None:
-            return self._restored_option
-        if not mopping:
-            return CLEANING_MODES["vacuum"]["name"]
-        return CLEANING_MODES[{"low": "mop_low", "middle": "mop_middle"}.get(water, "mop_high")]["name"]
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Zur Diagnose: der Modus, den der Roboter zuletzt gemeldet hat."""
+        return {"reported_by_robot": cm.name_of(cm.mode_from_dps(self.coordinator.data))}
 
     async def async_select_option(self, option: str) -> None:
         """Change the selected option."""
-        # Find the mode by name
-        selected_mode = None
-        for mode_key, mode_config in CLEANING_MODES.items():
-            if mode_config["name"] == option:
-                selected_mode = mode_key
-                break
-        
-        if not selected_mode:
-            logger.error(f"Invalid cleaning mode selected: {option}")
+        mode = cm.key_of(option)
+        if mode is None:
+            logger.error("Invalid cleaning mode selected: %s", option)
             return
-        
-        mode_config = CLEANING_MODES[selected_mode]
-        logger.info(f"Setting cleaning mode to: {mode_config['name']}")
-        
+
+        # Erst merken, dann senden: der Wunsch gilt fuer den naechsten Auftrag
+        # auch dann, wenn der Roboter gerade nicht erreichbar ist.
+        await self.coordinator.async_set_cleaning_mode(mode)
+
+        cfg = cm.MODES[mode]
         try:
-            # Set DPS 154
-            await self.coordinator.tuya_client.async_set({"154": mode_config["dps154"]})
+            await self.coordinator.tuya_client.async_set({cm.DPS_MODE: cfg["dps154"]})
             await asyncio.sleep(0.5)
-            
-            # Set DPS 10 if needed (for mopping modes)
-            if mode_config["dps10"]:
-                await self.coordinator.tuya_client.async_set({"10": mode_config["dps10"]})
+            if cfg["dps10"]:
+                await self.coordinator.tuya_client.async_set({cm.DPS_WATER: cfg["dps10"]})
             await asyncio.sleep(0.5)
-            
-            # Refresh state
             await self.coordinator.async_request_refresh()
-            
-            logger.info(f"Cleaning mode set to: {mode_config['name']}")
+            logger.info("Cleaning mode set to: %s", cfg["name"])
         except Exception as e:
-            logger.error(f"Failed to set cleaning mode: {e}")
+            logger.error(
+                "Reinigungsmodus %s gespeichert, aber nicht an den Roboter gesendet: %s",
+                cfg["name"], e,
+            )

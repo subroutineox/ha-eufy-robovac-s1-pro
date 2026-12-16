@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_COORDINATOR, CONF_DISCOVERED_DEVICES, DOMAIN, PLATFORMS, CONF_IP_ADDRESS
 from .coordinators import EufyTuyaDataUpdateCoordinator
+from . import clean_mode as cm
 from . import room_clean as rc
 from .discovery import discover
 from .eufy_local_id_grabber.clients import EufyHomeSession, TuyaAPISession
@@ -48,9 +49,17 @@ OWN_TIMERS_STORE_KEY = f"{DOMAIN}.own_timers"
 OWN_TIMERS_STORE_VERSION = 1
 PURGE_MAX_ROUNDS = 20
 
+# Gewuenschter Reinigungsmodus je Geraet, dauerhaft in .storage. Der Roboter
+# meldet den Modus nur bei Aenderungen; ohne diesen Speicher waere er nach
+# jedem Neustart unbekannt und der erste Auftrag liefe nur saugend.
+MODE_STORE_KEY = f"{DOMAIN}.cleaning_mode"
+MODE_STORE_VERSION = 1
+MODE_CACHE = f"{DOMAIN}_cleaning_modes"
+
 CLEAN_ROOMS_SCHEMA = vol.Schema(
     {
         vol.Required("rooms"): vol.All(cv.ensure_list, [vol.All(int, vol.Range(min=0, max=31))]),
+        vol.Optional("mode"): vol.In(list(cm.MODES)),
         vol.Optional("delay", default=120): vol.All(int, vol.Range(min=0, max=3600)),
         vol.Optional("cycle", default=0): vol.All(int, vol.Range(min=0, max=127)),
         vol.Optional("repeats", default=1): vol.All(int, vol.Range(min=1, max=2)),
@@ -98,6 +107,30 @@ def _async_store_cache(hass: HomeAssistant, entry: ConfigEntry, devices: list[di
             },
         },
     )
+
+
+async def _async_mode_cache(hass: HomeAssistant) -> dict:
+    """Gespeicherte Reinigungsmodi samt Store, einmal je Lauf geladen."""
+    cache = hass.data.get(MODE_CACHE)
+    if cache is None:
+        store = Store(hass, MODE_STORE_VERSION, MODE_STORE_KEY)
+        cache = {"store": store, "modes": (await store.async_load()) or {}}
+        hass.data[MODE_CACHE] = cache
+    return cache
+
+
+async def _async_attach_mode(hass: HomeAssistant, coordinator) -> None:
+    """Gespeicherten Modus in den Coordinator laden und das Speichern anbinden."""
+    cache = await _async_mode_cache(hass)
+    stored = cache["modes"].get(coordinator.device_id)
+    if stored in cm.MODES:
+        coordinator.cleaning_mode = stored
+
+    async def _save(device_id: str, mode: str) -> None:
+        cache["modes"][device_id] = mode
+        await cache["store"].async_save(dict(cache["modes"]))
+
+    coordinator.mode_saver = _save
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -182,6 +215,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     device_id=device_id,
                     local_key=local_key,
                 )
+                # Vor der ersten Abfrage: der gespeicherte Modus hat Vorrang vor
+                # dem, was der Roboter gleich meldet.
+                await _async_attach_mode(hass, coordinator)
 
                 # Try to get initial data, but don't fail if it doesn't work
                 try:
@@ -400,16 +436,32 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 except Exception:
                     logger.exception("clean_rooms: Aufraeumen fehlgeschlagen")
 
-                # Saugstufe, Wassermenge und Wischen aus dem Live-Zustand uebernehmen,
-                # damit eine Einstellung fuer manuelle und geplante Reinigung gilt.
-                params = rc.params_from_dps(coordinator.data)
+                # Wischen und Wassermenge kommen aus dem gespeicherten Modus, nicht
+                # aus dem Live-Zustand: den Modus meldet der Roboter nur bei
+                # Aenderungen, nach einem Neustart fehlt er. Ein fehlender Wert
+                # darf nie still zu "nur saugen" werden - dann lieber ablehnen.
+                mode = (
+                    call.data.get("mode")
+                    or coordinator.cleaning_mode
+                    or cm.mode_from_dps(coordinator.data)
+                )
+                if mode is None:
+                    _reject("Reinigungsmodus unbekannt - bitte einmal im Auswahlfeld waehlen")
+                    continue
+                # Die Saugstufe liefert jede Statusabfrage. Fehlt sie, hat der
+                # Roboter seit dem Start noch gar nicht geantwortet.
+                fan = cm.fan_from_dps(coordinator.data)
+                if fan is None:
+                    _reject("Saugstufe unbekannt - der Roboter hat noch keinen Status gemeldet")
+                    continue
+                params = cm.timer_params(mode, fan)
                 value, start = rc.clean_rooms_value(
                     rooms, delay=delay, cycle=cycle, repeats=repeats, **params
                 )
                 sig = rc.signature(rooms, start.hour, start.minute, cycle)
                 logger.info(
-                    "clean_rooms: %s um %02d:%02d (in %s s), fan=%s water=%s mop=%s x%s",
-                    names, start.hour, start.minute, delay,
+                    "clean_rooms: %s um %02d:%02d (in %s s), Modus %s, fan=%s water=%s mop=%s x%s",
+                    names, start.hour, start.minute, delay, mode,
                     params["fan"], params["water"], params["mop"], repeats,
                 )
                 try:
@@ -447,7 +499,16 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
             hass.bus.async_fire(
                 f"{DOMAIN}_clean_scheduled",
-                {"rooms": rooms, "names": names, "start": start.isoformat()},
+                {
+                    "rooms": rooms,
+                    "names": names,
+                    "start": start.isoformat(),
+                    "mode": mode,
+                    "mode_name": cm.name_of(mode),
+                    "mop": params["mop"],
+                    "water": params["water"],
+                    "fan": params["fan"],
+                },
             )
 
     async def _handle_cancel_clean(call: ServiceCall) -> None:

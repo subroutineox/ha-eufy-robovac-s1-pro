@@ -37,7 +37,8 @@ clean_rooms:
     Legt eine einmalige Aufgabe für die gewählten Räume an. Der Roboter startet
     sie selbst, sobald die Minute erreicht ist. Umgeht damit den defekten
     Raumbefehl auf DPS 152. Eigene ältere Einmal-Aufgaben werden vorher gelöscht.
-    Steht die neue danach nicht in der Liste des Roboters, gibt es das Ereignis
+    Steht die neue danach nicht in der Liste des Roboters oder ist der
+    Reinigungsmodus nicht bekannt, gibt es das Ereignis
     eufy_robovac_s1_pro_clean_rejected statt eufy_robovac_s1_pro_clean_scheduled.
   fields:
     rooms:
@@ -47,6 +48,22 @@ clean_rooms:
       example: "[3]"
       selector:
         object:
+    mode:
+      name: Modus
+      description: >-
+        Nur für diesen Auftrag. Ohne Angabe gilt der Modus aus dem Auswahlfeld
+        „Cleaning Mode“, den die Integration dauerhaft speichert.
+      selector:
+        select:
+          options:
+            - label: Nur saugen
+              value: vacuum
+            - label: Saugen und wischen, wenig Wasser
+              value: mop_low
+            - label: Saugen und wischen, mittel
+              value: mop_middle
+            - label: Saugen und wischen, viel Wasser
+              value: mop_high
     delay:
       name: Vorlauf
       description: Sekunden bis zum Start. Wird auf die nächste volle Minute aufgerundet.

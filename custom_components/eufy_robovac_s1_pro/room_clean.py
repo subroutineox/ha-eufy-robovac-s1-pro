@@ -193,21 +193,12 @@ def request(method: int, timer: bytes | None = None) -> str:
     return _wire(payload)
 
 
-def params_from_dps(data: dict | None) -> dict:
-    """Leitet Saugstufe, Wassermenge und Wischen aus dem Live-Zustand ab.
-
-    So gilt eine Einstellung fuer manuelle wie geplante Reinigung:
-    DPS 9 = Saugstufe, DPS 10 = Wassermenge, DPS 154 = wird gewischt.
-    """
-    data = data or {}
-    fan = FAN.get(str(data.get("9", "")).lower(), 0)
-    water = WATER.get(str(data.get("10", "")).lower(), 0)
-    mop = _mopping(str(data.get("154", "")))
-    return {"fan": fan, "water": water, "mop": bool(mop)}
-
-
 def _mopping(dps154: str) -> bool | None:
-    """Wischen aktiv? Feld 1.1 in DPS 154 gesetzt bedeutet ja."""
+    """Wischen aktiv? Feld 1.1 in DPS 154 gesetzt bedeutet ja. None = unbekannt.
+
+    Welche Parameter ein Auftrag bekommt, entscheidet clean_mode.py - nicht
+    mehr dieser Live-Wert, der nach einem Neustart fehlt.
+    """
     body = _unwire(dps154)
     if not body:
         return None
