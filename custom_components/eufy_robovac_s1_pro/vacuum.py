@@ -1,8 +1,6 @@
 import logging
 from typing import Any
 import asyncio
-import base64
-from enum import Enum
 
 from homeassistant.components.vacuum import (
     StateVacuumEntity,
@@ -16,6 +14,12 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_COORDINATOR, CONF_DISCOVERED_DEVICES, DOMAIN
+from .work_status import (  # noqa: F401 - sensor.py holt die Namen von hier
+    RobovacState,
+    SUBSTATUS_DESCRIPTIONS,
+    decode_dps153_to_state,
+    decode_error_codes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,251 +51,6 @@ S1_PRO_COMMANDS = {
     "cleaning": "AggO",     # æŽƒé™¤ä¸­
     "pause": "AggN",        # ä¸€æ™‚åœæ­¢
     "return": "AggG",       # ã‚¹ãƒ†ãƒ¼ã‚·ãƒ§ãƒ³å¸°é‚„
-}
-
-
-class RobovacState(Enum):
-    """ãƒ­ãƒœãƒƒãƒˆæŽƒé™¤æ©Ÿã®çŠ¶æ…‹å®šç¾©"""
-    CLEANING = "cleaning"
-    PAUSED = "paused"
-    RETURNING = "returning"
-    DOCKED = "docked"
-    ERROR = "error"
-    UNKNOWN = "unknown"
-
-
-def _pb_varint(buf: bytes, i: int) -> tuple[int, int]:
-    """Liest ein Protobuf-Varint ab Position i (Wert, neue Position)."""
-    shift = 0
-    result = 0
-    while True:
-        b = buf[i]
-        i += 1
-        result |= (b & 0x7F) << shift
-        if not b & 0x80:
-            return result, i
-        shift += 7
-        if shift > 63:
-            raise ValueError("varint too long")
-
-
-def _pb_fields(buf: bytes) -> dict[int, list]:
-    """Zerlegt eine Protobuf-Nachricht in {Feldnummer: [Werte]} (Varint als int, LEN als bytes)."""
-    fields: dict[int, list] = {}
-    i = 0
-    while i < len(buf):
-        key, i = _pb_varint(buf, i)
-        num, wire = key >> 3, key & 0x07
-        if wire == 0:
-            val, i = _pb_varint(buf, i)
-        elif wire == 2:
-            ln, i = _pb_varint(buf, i)
-            if i + ln > len(buf):
-                raise ValueError("length out of range")
-            val = bytes(buf[i:i + ln])
-            i += ln
-        elif wire == 5:
-            val = bytes(buf[i:i + 4])
-            i += 4
-        elif wire == 1:
-            val = bytes(buf[i:i + 8])
-            i += 8
-        else:
-            raise ValueError(f"unsupported wire type {wire}")
-        fields.setdefault(num, []).append(val)
-    return fields
-
-
-def _decode_dps153_room_mode(decoded: bytes) -> "tuple[RobovacState, str] | None":
-    """Status bei Raum-/Zonenreinigung (Modus-Feld != 0), z. B. geplante Raumauftraege.
-
-    DPS 153 ist eine laengenpraefixierte Protobuf-Nachricht: Feld 1 = Modus, Feld 2 = Zustand
-    (5 reinigt, 7 faehrt heim, 9 Stationsarbeit), Feld 6 = laufender Auftrag (Feld 1 = 1: pausiert),
-    Feld 7 = Moppwaesche, Feld 31 = Absaugen. Der aeltere Byte-Mustervergleich kennt nur Modus 0
-    ("0a 00") und meldete Raumauftraege deshalb faelschlich als DOCKED.
-    Gibt None zurueck, wenn es kein Raum-Modus ist - dann entscheidet der bisherige Vergleich.
-    """
-    try:
-        length, start = _pb_varint(decoded, 0)
-        f = _pb_fields(decoded[start:start + length])
-        mode_msg = f.get(1, [b""])[0]
-        if not isinstance(mode_msg, bytes) or not mode_msg:
-            return None
-        if not _pb_fields(mode_msg).get(1, [0])[0]:
-            return None
-        state = f.get(2, [0])[0]
-        task = f.get(6, [None])[0]
-        task_f = _pb_fields(task) if task else {}
-        if state == 5:
-            if task_f.get(1, [0])[0] == 1:
-                return RobovacState.PAUSED, "paused"
-            return RobovacState.CLEANING, "cleaning"
-        if state == 7:
-            return RobovacState.RETURNING, "returning"
-        if state == 9:
-            if 31 in f:
-                return RobovacState.DOCKED, "dust_collecting"
-            if 7 in f:
-                return RobovacState.DOCKED, "mop_washing"
-            if task is not None:
-                return RobovacState.DOCKED, "water_refilling"
-            return RobovacState.DOCKED, "mop_drying" if 3 in f else "mop_operations"
-        return None
-    except (IndexError, ValueError, TypeError):
-        return None
-
-
-def decode_dps153_to_state(dps153_value: str) -> tuple[RobovacState, str]:
-    """
-    dps153ã®å€¤ã‹ã‚‰ãƒ­ãƒœãƒƒãƒˆæŽƒé™¤æ©Ÿã®çŠ¶æ…‹ã¨ã‚µãƒ–ã‚¹ãƒ†ãƒ¼ã‚¿ã‚¹ã‚’åˆ¤å®š
-    
-    ã“ã®é–¢æ•°ã¯ç’°å¢ƒã‚„è¨­å®šã®é•ã„ã«å¯¾å¿œã§ãã‚‹ã‚ˆã†ã€ãƒã‚¤ãƒˆãƒ‘ã‚¿ãƒ¼ãƒ³ã®
-    æ™®éçš„ãªç‰¹å¾´ã«åŸºã¥ã„ã¦åˆ¤å®šã‚’è¡Œã„ã¾ã™ã€‚
-    
-    åˆ¤å®šãƒ­ã‚¸ãƒƒã‚¯:
-    1. Cleaning: Byte[1]=0x0a, Byte[2]=0x00, Byte[3]=0x10, Byte[4]=0x05, length=7
-    2. Paused: Byte[1]=0x0a, Byte[2]=0x00, Byte[3]=0x10, Byte[4]=0x05, length>=9, Byte[6]=0x02
-    3. Returning: Byte[1]=0x10, Byte[2]=0x07, Byte[3]=0x42
-    4. Docked: ä¸Šè¨˜ä»¥å¤–ã®å ´åˆ
-    
-    Args:
-        dps153_value: Base64ã‚¨ãƒ³ã‚³ãƒ¼ãƒ‰ã•ã‚ŒãŸdps153ã®å€¤ã€ã¾ãŸã¯ãƒã‚¤ãƒˆåˆ—
-        
-    Returns:
-        (RobovacState, substatus_str): åˆ¤å®šã•ã‚ŒãŸçŠ¶æ…‹ã¨ã‚µãƒ–ã‚¹ãƒ†ãƒ¼ã‚¿ã‚¹æ–‡å­—åˆ—ã®ã‚¿ãƒ—ãƒ«
-    """
-    try:
-        # Base64æ–‡å­—åˆ—ã®å ´åˆã¯ãƒ‡ã‚³ãƒ¼ãƒ‰
-        if isinstance(dps153_value, str):
-            decoded = base64.b64decode(dps153_value)
-        else:
-            decoded = dps153_value
-
-        # Raum-/Zonenauftraege (Modus != 0) per Protobuf auswerten
-        room_mode = _decode_dps153_room_mode(decoded)
-        if room_mode is not None:
-            return room_mode
-        
-        # æœ€ä½Žé™ã®é•·ã•ãƒã‚§ãƒƒã‚¯
-        if len(decoded) < 3:
-            logger.warning(f"dps153 data too short: {len(decoded)} bytes")
-            return RobovacState.UNKNOWN, "unknown"
-        
-        byte1 = decoded[1]
-        byte2 = decoded[2]
-        
-        # ãƒ‡ãƒãƒƒã‚°ãƒ­ã‚°
-        hex_str = ' '.join([f"{b:02x}" for b in decoded])
-        logger.debug(f"dps153 decoded: {hex_str}")
-        
-        # ========== ä¸»è¦ãªçŠ¶æ…‹åˆ¤å®š ==========
-        
-        # Byte[1]=0x0a, Byte[2]=0x00 ã®ãƒ‘ã‚¿ãƒ¼ãƒ³
-        # (Cleaning, Paused, ãƒ¢ãƒƒãƒ—é–¢é€£Docked)
-        if byte1 == 0x0a and byte2 == 0x00:
-            if len(decoded) >= 5:
-                byte3 = decoded[3]
-                byte4 = decoded[4]
-                
-                # Cleaning/Pausedã®ãƒ‘ã‚¿ãƒ¼ãƒ³
-                if byte3 == 0x10 and byte4 == 0x05:
-                    # Pausedã®åˆ¤å®š
-                    if len(decoded) >= 7 and decoded[6] == 0x02:
-                        return RobovacState.PAUSED, "paused"
-                    else:
-                        return RobovacState.CLEANING, "cleaning"
-                
-                # ãƒ¢ãƒƒãƒ—é–¢é€£Dockedã®ãƒ‘ã‚¿ãƒ¼ãƒ³
-                elif byte3 == 0x10 and byte4 == 0x09:
-                    substatus = _get_docked_substatus(decoded)
-                    return RobovacState.DOCKED, substatus
-        
-        # Returning ã®åˆ¤å®š
-        if byte1 == 0x10 and byte2 == 0x07:
-            if len(decoded) >= 4 and decoded[3] == 0x42:
-                return RobovacState.RETURNING, "returning"
-        
-        # Docked (ãã®ä»–) ã®åˆ¤å®š
-        if byte1 == 0x10:
-            substatus = _get_docked_substatus(decoded)
-            return RobovacState.DOCKED, substatus
-        
-        # ãƒ‡ãƒ•ã‚©ãƒ«ãƒˆã¯Docked (æœªçŸ¥ã®ãƒ‘ã‚¿ãƒ¼ãƒ³ã§ã‚‚å®‰å…¨å´ã«å€’ã™)
-        logger.warning(f"Unknown dps153 pattern, defaulting to DOCKED: {hex_str}")
-        return RobovacState.DOCKED, "idle"
-        
-    except Exception as e:
-        logger.error(f"Error decoding dps153: {e}", exc_info=True)
-        return RobovacState.UNKNOWN, "error"
-
-
-def _get_docked_substatus(decoded: bytes) -> str:
-    """
-    DockedçŠ¶æ…‹ã®è©³ç´°ãªã‚µãƒ–ã‚¹ãƒ†ãƒ¼ã‚¿ã‚¹ã‚’å–å¾—
-    
-    Args:
-        decoded: ãƒ‡ã‚³ãƒ¼ãƒ‰ã•ã‚ŒãŸdps153ã®ãƒã‚¤ãƒˆåˆ—
-        
-    Returns:
-        ã‚µãƒ–ã‚¹ãƒ†ãƒ¼ã‚¿ã‚¹æ–‡å­—åˆ—
-    """
-    if len(decoded) < 3:
-        return "unknown"
-    
-    byte1 = decoded[1]
-    byte2 = decoded[2]
-    
-    # Byte[1]=0x10 ã®å ´åˆ
-    if byte1 == 0x10:
-        if byte2 == 0x03:
-            # å……é›»é–¢é€£
-            if len(decoded) >= 5:
-                if decoded[4] == 0x00:
-                    return "charging"
-                elif decoded[4] == 0x02:
-                    return "fully_charged"
-            return "charging"
-        
-        elif byte2 == 0x09:
-            # ãƒ¢ãƒƒãƒ—é–¢é€£æ“ä½œ
-            if len(decoded) >= 4:
-                byte3 = decoded[3]
-                
-                if byte3 == 0xfa:
-                    return "dust_collecting"
-                elif byte3 == 0x1a:
-                    return "mop_drying"
-                elif byte3 == 0x3a:
-                    return "mop_washing"
-            
-            return "mop_operations"
-    
-    # Byte[1]=0x0a ã®å ´åˆ (çµ¦æ°´ä¸­ã€æŽƒé™¤å‰ãƒ¢ãƒƒãƒ—æ´—æµ„ä¸­ãªã©)
-    if byte1 == 0x0a and byte2 == 0x00:
-        if len(decoded) >= 5 and decoded[3] == 0x10 and decoded[4] == 0x09:
-            if len(decoded) >= 12 and decoded[11] == 0x3a:
-                return "mop_washing_pre"
-            return "water_refilling"
-    
-    return "idle"
-
-
-# ã‚µãƒ–ã‚¹ãƒ†ãƒ¼ã‚¿ã‚¹ã®äººé–“ãŒèª­ã‚ã‚‹èª¬æ˜Žæ–‡
-SUBSTATUS_DESCRIPTIONS = {
-    "charging": "Charging",
-    "fully_charged": "Fully Charged",
-    "dust_collecting": "Collecting Dust",
-    "water_refilling": "Refilling Water",
-    "mop_washing_pre": "Pre-washing Mop",
-    "mop_washing": "Washing Mop",
-    "mop_drying": "Drying Mop",
-    "mop_operations": "Mop Operations",
-    "cleaning": "Cleaning",
-    "paused": "Paused",
-    "returning": "Returning to Dock",
-    "idle": "Idle",
-    "unknown": "Unknown",
-    "error": "Error",
 }
 
 
@@ -512,6 +271,11 @@ class RobovacVacuum(CoordinatorEntity, StateVacuumEntity):
             error_code = self.coordinator.data.get("6")
             if isinstance(error_code, int) and error_code >= 100:
                 return str(error_code)
+            # Fehlercodes, die der Roboter selbst meldet (DPS 177). Was sie
+            # bedeuten, zeigt die eufy-App.
+            errors, _ = decode_error_codes(self.coordinator.data.get("177") or "")
+            if errors:
+                return ", ".join(str(code) for code in errors)
         return None
 
     @property

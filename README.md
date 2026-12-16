@@ -231,6 +231,18 @@ Pull requests are welcome!
 
 ## Changelog
 
+### v1.2.7 (fork)
+- **Fix: a fault at the station was shown as "docked / idle".** DPS 153 state 2
+  is `FAULT` in Eufy's WorkStatus message (for example when mop washing aborts
+  and the task stays paused). It was treated as an unknown pattern. The vacuum
+  entity now reports `error` with substatus `fault`, and the `error_code`
+  attribute carries the code(s) the robot reports on DPS 177. What a code means
+  is only shown in the Eufy app.
+- Status decoding moved to `work_status.py` (no Home Assistant imports) and
+  covered by tests with recorded values.
+- The empty status message the robot sends for a moment while docking no
+  longer logs a warning each time.
+
 ### v1.2.6 (fork)
 - **Fix: first room clean after a restart ran vacuum-only.** The mopping flag
   was read from the last reported DPS 154, which the robot does not include in
